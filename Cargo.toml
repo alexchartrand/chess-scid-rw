@@ -10,7 +10,6 @@ repository = "https://github.com/Fab2bprog/chess-scid-rw"
 readme = "README.md"
 keywords = ["chess", "scid", "pgn", "database", "parser"]
 categories = ["parser-implementations", "games"]
-exclude = ["/docs/*.md"]
 
 [features]
 default = ["chess-extras"]
