@@ -13,6 +13,8 @@
 //! public types — this module is not part of the public API and its
 //! shape may change freely.
 
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::entry::IndexEntry;
@@ -34,14 +36,120 @@ pub(crate) fn derive_paths(index_path: &Path, namebase_ext: &str, games_ext: &st
     )
 }
 
-/// A SCID database (si4 or si5) fully loaded in memory: index decoded,
-/// names resolved, games file kept as-is (individual blobs are
-/// extracted on demand by `game_pgn`). Shared body of `Si4Database`/
+/// The games file (`.sg4`/`.sg5`), seen as one logical byte sequence: the
+/// file as it was on disk when the database was opened, followed by every
+/// blob appended since (by `add_game`/`update_game`), which stay in memory
+/// until `save`. Blobs from the file are read on demand rather than loaded
+/// up front, so opening a database costs memory proportional to its index,
+/// not to its games file (which can be several GB).
+struct GamesStore {
+    /// The games file as opened, `None` for a database created in memory
+    /// (or after `compact`, which moves every live blob into `appended`).
+    file: Option<File>,
+    /// Length of `file` when it was opened; bytes past it are not used.
+    file_len: u64,
+    /// Bytes logically at offsets `file_len..`.
+    appended: Vec<u8>,
+}
+
+impl GamesStore {
+    fn empty() -> Self {
+        Self { file: None, file_len: 0, appended: Vec::new() }
+    }
+
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        Ok(Self { file: Some(file), file_len, appended: Vec::new() })
+    }
+
+    /// Logical length: file part plus appended bytes.
+    fn len(&self) -> u64 {
+        self.file_len + self.appended.len() as u64
+    }
+
+    fn append(&mut self, blob: &[u8]) {
+        self.appended.extend_from_slice(blob);
+    }
+
+    /// The `len` bytes at logical offset `start`, or `None` if that span
+    /// is out of bounds or the file can no longer be read.
+    fn read(&self, start: u64, len: usize) -> Option<Vec<u8>> {
+        let end = start.checked_add(len as u64)?;
+        if end > self.len() {
+            return None;
+        }
+        let mut out = vec![0u8; len];
+        // Part of the span that lies in the file, then in `appended`.
+        let in_file = usize::try_from(self.file_len.saturating_sub(start)).map_or(len, |n| n.min(len));
+        if in_file > 0 {
+            read_exact_at(self.file.as_ref()?, &mut out[..in_file], start).ok()?;
+        }
+        if in_file < len {
+            let from = usize::try_from(start + in_file as u64 - self.file_len).ok()?;
+            out[in_file..].copy_from_slice(&self.appended[from..from + (len - in_file)]);
+        }
+        Some(out)
+    }
+
+    /// Writes the whole logical content to `out`, streaming the file part.
+    fn write_to(&self, out: &mut impl Write) -> io::Result<()> {
+        if let Some(file) = &self.file {
+            let mut part = file.take(self.file_len);
+            // `take` reads from the handle's cursor; `read` never moves it
+            // (positioned reads), so it is still at 0 unless a previous
+            // `write_to` moved it: rewind first.
+            io::Seek::rewind(part.get_mut())?;
+            let copied = io::copy(&mut part, out)?;
+            if copied != self.file_len {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "games file shrank while open"));
+            }
+        }
+        out.write_all(&self.appended)
+    }
+}
+
+/// Positioned read that does not use (or move) the handle's cursor, so
+/// `&File` reads stay safe to share.
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+/// Windows' `seek_read` moves the cursor, but `write_to` rewinds before
+/// using it, and every other read goes through here.
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        match std::os::windows::fs::FileExt::seek_read(file, buf, offset) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "games file truncated")),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::io::Seek;
+    let mut f = file;
+    f.seek(io::SeekFrom::Start(offset))?;
+    f.read_exact(buf)
+}
+
+/// A SCID database (si4 or si5): index decoded and names resolved in
+/// memory, games file read on demand (individual blobs are extracted by
+/// `game_pgn`, see [`GamesStore`]). Shared body of `Si4Database`/
 /// `Si5Database`, which each wrap one of these.
 pub(crate) struct LoadedDatabase {
     entries: Vec<IndexEntry>,
     names:   NameTables,
-    games:   Vec<u8>,
+    games:   GamesStore,
 }
 
 impl LoadedDatabase {
@@ -62,12 +170,13 @@ impl LoadedDatabase {
     ) -> Result<Self, ScidError> {
         let index_bytes = std::fs::read(index_path)?;
         let names_bytes = std::fs::read(namebase_path)?;
-        let games_bytes = std::fs::read(games_path)?;
+        let games = GamesStore::open(games_path)?;
 
         let entries = read_entries(&index_bytes)?;
+        drop(index_bytes);
         let names   = read_names(&names_bytes)?;
 
-        Ok(Self { entries, names, games: games_bytes })
+        Ok(Self { entries, names, games })
     }
 
     /// Number of games in the database.
@@ -88,13 +197,14 @@ impl LoadedDatabase {
         // early filtering on it here, `game_blob` decodes non-standard
         // starting positions normally (see its module doc).
 
-        let start = usize::try_from(entry.offset).map_err(|_| GameDecodeError::BadOffset)?;
-        let end = start
-            .checked_add(entry.length as usize)
+        // An I/O error reading the games file is reported as `BadOffset`
+        // too: either way the blob the entry points to can't be read.
+        let blob = self
+            .games
+            .read(entry.offset, entry.length as usize)
             .ok_or(GameDecodeError::BadOffset)?;
-        let blob = self.games.get(start..end).ok_or(GameDecodeError::BadOffset)?;
 
-        pgn_build::build_pgn(entry, &self.names, blob)
+        pgn_build::build_pgn(entry, &self.names, &blob)
     }
 
     // -----------------------------------------------------------------------
@@ -104,7 +214,7 @@ impl LoadedDatabase {
     /// Creates a new, empty in-memory database (no disk I/O) — the shared
     /// body of `Si4Database::create`/`Si5Database::create`.
     pub(crate) fn empty() -> Self {
-        Self { entries: Vec::new(), names: NameTables::default(), games: Vec::new() }
+        Self { entries: Vec::new(), names: NameTables::default(), games: GamesStore::empty() }
     }
 
     /// Mutable access to the name tables, for the caller to resolve/create
@@ -141,14 +251,14 @@ impl LoadedDatabase {
         if length > 0x1_FFFF {
             return Err(StorageLimitError::GameTooLarge);
         }
-        let offset = u64::try_from(self.games.len()).map_err(|_| StorageLimitError::DatabaseTooLarge)?;
+        let offset = self.games.len();
         if offset >= (1u64 << max_offset_bits) {
             return Err(StorageLimitError::DatabaseTooLarge);
         }
 
         entry.offset = offset;
         entry.length = length;
-        self.games.extend_from_slice(blob);
+        self.games.append(blob);
         self.entries.push(entry);
         Ok(())
     }
@@ -219,7 +329,7 @@ impl LoadedDatabase {
         if length > 0x1_FFFF {
             return Err(StorageLimitError::GameTooLarge.into());
         }
-        let offset = u64::try_from(self.games.len()).map_err(|_| StorageLimitError::DatabaseTooLarge)?;
+        let offset = self.games.len();
         if offset >= (1u64 << max_offset_bits) {
             return Err(StorageLimitError::DatabaseTooLarge.into());
         }
@@ -227,7 +337,7 @@ impl LoadedDatabase {
         entry.offset = offset;
         entry.length = length;
         entry.deleted = self.entries[n].deleted;
-        self.games.extend_from_slice(blob);
+        self.games.append(blob);
         self.entries[n] = entry;
         Ok(())
     }
@@ -261,11 +371,11 @@ impl LoadedDatabase {
     ///
     /// Returns the number of bytes reclaimed.
     pub(crate) fn compact(&mut self) -> usize {
-        let mut new_games = Vec::with_capacity(self.games.len());
+        // Builds the compacted file in memory (the old one is still the
+        // read source until `save` replaces it).
+        let mut new_games = Vec::new();
         for entry in &mut self.entries {
-            let start = usize::try_from(entry.offset).unwrap_or(usize::MAX);
-            let end = start.saturating_add(entry.length as usize);
-            let blob = self.games.get(start..end).unwrap_or(&[]);
+            let blob = self.games.read(entry.offset, entry.length as usize).unwrap_or_default();
             debug_assert_eq!(
                 blob.len(),
                 entry.length as usize,
@@ -273,12 +383,13 @@ impl LoadedDatabase {
             );
 
             let new_offset = new_games.len();
-            new_games.extend_from_slice(blob);
+            new_games.extend_from_slice(&blob);
             entry.offset = u64::try_from(new_offset).unwrap_or(u64::MAX);
         }
 
-        let reclaimed = self.games.len().saturating_sub(new_games.len());
-        self.games = new_games;
+        let old_len = usize::try_from(self.games.len()).unwrap_or(usize::MAX);
+        let reclaimed = old_len.saturating_sub(new_games.len());
+        self.games = GamesStore { file: None, file_len: 0, appended: new_games };
         reclaimed
     }
 
@@ -305,9 +416,9 @@ impl LoadedDatabase {
         write_entries: impl FnOnce(&[IndexEntry]) -> Vec<u8>,
         write_names: impl FnOnce(&NameTables) -> Vec<u8>,
     ) -> Result<(), ScidError> {
-        write_atomically(index_path, &write_entries(&self.entries))?;
-        write_atomically(namebase_path, &write_names(&self.names))?;
-        write_atomically(games_path, &self.games)?;
+        write_atomically(index_path, |out| out.write_all(&write_entries(&self.entries)))?;
+        write_atomically(namebase_path, |out| out.write_all(&write_names(&self.names)))?;
+        write_atomically(games_path, |out| self.games.write_to(out))?;
         Ok(())
     }
 }
@@ -317,9 +428,11 @@ impl LoadedDatabase {
 /// the same filesystem) — a process crash or I/O error during the write
 /// itself leaves the previous file at `path` untouched rather than
 /// truncated/corrupted.
-fn write_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> {
+fn write_atomically(path: &Path, write: impl FnOnce(&mut io::BufWriter<File>) -> io::Result<()>) -> io::Result<()> {
     let tmp_name = format!("{}.tmp", path.file_name().and_then(|n| n.to_str()).unwrap_or("scid"));
     let tmp_path = path.with_file_name(tmp_name);
-    std::fs::write(&tmp_path, data)?;
+    let mut out = io::BufWriter::new(File::create(&tmp_path)?);
+    write(&mut out)?;
+    out.into_inner().map_err(io::IntoInnerError::into_error)?.sync_all()?;
     std::fs::rename(&tmp_path, path)
 }
